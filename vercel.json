@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "api/turn-credentials.js": {
+      "maxDuration": 10
+    }
+  }
+}
