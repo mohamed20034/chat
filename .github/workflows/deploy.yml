@@ -11,6 +11,7 @@ concurrency:
   group: pages
   cancel-in-progress: true
 jobs:
+  # Each push creates a fresh Pages artifact for the matching deploy run.
   deploy:
     runs-on: ubuntu-latest
     environment:
