@@ -83,7 +83,7 @@ function watchSpeaking(id,mediaStream){
   try{
     const analyser=audioContext.createAnalyser();analyser.fftSize=512;analyser.smoothingTimeConstant=.72;
     const source=audioContext.createMediaStreamSource(mediaStream);source.connect(analyser);
-    voiceAnalyzers.set(id,{analyser:analyser,source:source,data:new Uint8Array(analyser.fftSize)});
+    voiceAnalyzers.set(id,{analyser:analyser,source:source,data:new Uint8Array(analyser.fftSize),level:0,aboveSince:0,belowSince:0,active:false});
     if(!speakingRaf)monitorSpeaking();
   }catch(err){console.warn('Voice activity detection unavailable:',err);}
 }
@@ -97,12 +97,28 @@ function refreshSpeakingIndicators(){
 }
 function monitorSpeaking(){
   let changed=false;
+  const now=performance.now();
   for(const [id,item] of voiceAnalyzers){
-    item.analyser.getByteTimeDomainData(item.data);let sum=0;
+    item.analyser.getByteTimeDomainData(item.data);
+    let sum=0;
     for(const value of item.data){const sample=(value-128)/128;sum+=sample*sample;}
-    const rms=Math.sqrt(sum/item.data.length),active=rms>.045;
-    if(active&&!speakingUsers.has(id)){speakingUsers.add(id);changed=true;}
-    else if(!active&&speakingUsers.delete(id))changed=true;
+    const rms=Math.sqrt(sum/item.data.length);
+    item.level=item.level*.78+rms*.22;
+    if(!item.active){
+      if(item.level>.028){
+        if(!item.aboveSince)item.aboveSince=now;
+        if(now-item.aboveSince>=120){
+          item.active=true;item.belowSince=0;changed=true;speakingUsers.add(id);
+        }
+      }else item.aboveSince=0;
+    }else{
+      if(item.level<.016){
+        if(!item.belowSince)item.belowSince=now;
+        if(now-item.belowSince>=320){
+          item.active=false;item.aboveSince=0;changed=true;speakingUsers.delete(id);
+        }
+      }else item.belowSince=0;
+    }
   }
   if(changed)refreshSpeakingIndicators();
   if(voiceAnalyzers.size)speakingRaf=requestAnimationFrame(monitorSpeaking);
