@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const CFG = 'openchat.supabase.config.v1', NAME = 'openchat.display-name.v1', ROOMS = 'openchat.private-rooms.v1';
 let db, me, channel, room = 'public', keyText = null, locked = false, stream = null, muted = false;
-const TURN_CREDENTIALS_ENDPOINT = 'https://chat-7ws609l8h-mohsenagar15-2099.vercel.app/api/turn-credentials';
+const TURN_CREDENTIALS_ENDPOINT = 'https://chat-mohsenagar15-2099.vercel.app/api/turn-credentials';
 let peers = new Map(), peerPromises = new Map(), seen = new Set(), nick = (localStorage.getItem(NAME) || '').trim().slice(0,32), dmId = null, dmPeer = null, attRoom = false;
 if (nick === 'Guest') nick = '';
 let toastTimer;
