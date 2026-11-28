@@ -11,7 +11,6 @@ concurrency:
   group: pages
   cancel-in-progress: true
 jobs:
-  # Each push creates a fresh Pages artifact for the matching deploy run.
   deploy:
     runs-on: ubuntu-latest
     environment:
@@ -26,6 +25,9 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: .
+          name: pages-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: pages-${{ github.run_id }}-${{ github.run_attempt }}
