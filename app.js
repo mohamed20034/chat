@@ -7,6 +7,7 @@ if (nick === 'Guest') nick = '';
 let toastTimer;
 let audioContext=null,audioUnlocked=false;
 let previousVoiceUsers=new Set(),voicePresenceReady=false;
+const voiceAnalyzers=new Map(),speakingUsers=new Set();let speakingRaf=0;
 function unlockUiAudio(){const AudioCtx=window.AudioContext||window.webkitAudioContext;if(!AudioCtx)return;if(!audioContext)audioContext=new AudioCtx();if(audioContext.state==='suspended')audioContext.resume().then(()=>audioUnlocked=true).catch(()=>{});else audioUnlocked=true}
 document.addEventListener('pointerdown',unlockUiAudio,{capture:true});
 document.addEventListener('keydown',unlockUiAudio,{capture:true});
@@ -22,7 +23,7 @@ function updateVoiceConnectionState(){if(!stream){setVoiceConnection('disconnect
 function toastMsg(s){ $('toast').textContent=s; $('toast').classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3000); }
 function config(){try{const saved=JSON.parse(localStorage.getItem(CFG)||'{}');return {url:saved.url||'https://hsoedbmcnbpzednlsbpm.supabase.co',anonKey:saved.anonKey||'sb_publishable_0_J5tX9-lUXTXbVFTcUDgw_IFoaTJfw'}}catch{return {url:'https://hsoedbmcnbpzednlsbpm.supabase.co',anonKey:'sb_publishable_0_J5tX9-lUXTXbVFTcUDgw_IFoaTJfw'}}}
 function cleanUrl(s){return String(s||'').trim().replace(/\/+$/,'')}
-function updateProfile(){ $('myName').textContent=nick; $('myAvatar').textContent=nick[0].toUpperCase(); }
+function updateProfile(){ $('myName').textContent=nick; $('myAvatar').textContent=nick[0].toUpperCase();if(me&&me.id)$('myAvatar').dataset.voiceUser=me.id; }
 function bytes64(a){let b='';a.forEach(x=>b+=String.fromCharCode(x));return btoa(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
 function from64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');s+='='.repeat((4-s.length%4)%4);return Uint8Array.from(atob(s),c=>c.charCodeAt(0))}
 function token(n){return bytes64(crypto.getRandomValues(new Uint8Array(n)))}
@@ -62,7 +63,7 @@ function presence(){
   if(voicePresenceReady){for(const id of current)if(!previousVoiceUsers.has(id)&&id!==me?.id)playUiSound('join');for(const id of previousVoiceUsers)if(!current.has(id)&&id!==me?.id)playUiSound('leave')}else voicePresenceReady=true;
   previousVoiceUsers=current;
   $('voicePeople').replaceChildren();
-  talking.slice(0,5).forEach(x=>{const b=document.createElement('span');b.className='mini-avatar';b.title=x.name||'Guest';b.textContent=(x.name||'?')[0].toUpperCase();$('voicePeople').append(b)});
+  talking.slice(0,5).forEach(x=>{const b=document.createElement('span');b.className='mini-avatar';b.dataset.voiceUser=x.user_id;b.title=x.name||'Guest';b.textContent=(x.name||'?')[0].toUpperCase();b.classList.toggle('speaking',speakingUsers.has(x.user_id));$('voicePeople').append(b)});
   $('voiceStatus').textContent=stream?talking.length+' people in voice':(talking.length?talking.length+' in voice · join to talk':'Join the room to talk live');
   updateVoiceConnectionState();if(stream)setTimeout(syncPeers,100);
 }
@@ -75,23 +76,57 @@ async function createRoom(){const id=token(18),k=token(32);await enterRoom(id,k,
 async function copyInvite(){if(!locked)return;try{await navigator.clipboard.writeText(inviteLink(room,keyText));toastMsg('Private invite link copied.')}catch{toastMsg('Clipboard unavailable. Copy the full address-bar link.')}}
 async function joinFromInput(e){e.preventDefault();const parsed=parseInvite($('inviteInput').value);if(!parsed){$('joinError').textContent='Paste the complete invite link, including #key=…';return}$('joinError').textContent='';$('joinModal').close();$('inviteInput').value='';await enterRoom(parsed.id,parsed.k,true)}
 function flatten(){return channel?Object.values(channel.presenceState()).flat():[]}
+
+function watchSpeaking(id,mediaStream){
+  stopWatchingSpeaking(id);
+  if(!audioContext||!mediaStream||!mediaStream.getAudioTracks().length)return;
+  try{
+    const analyser=audioContext.createAnalyser();analyser.fftSize=512;analyser.smoothingTimeConstant=.72;
+    const source=audioContext.createMediaStreamSource(mediaStream);source.connect(analyser);
+    voiceAnalyzers.set(id,{analyser:analyser,source:source,data:new Uint8Array(analyser.fftSize)});
+    if(!speakingRaf)monitorSpeaking();
+  }catch(err){console.warn('Voice activity detection unavailable:',err);}
+}
+function stopWatchingSpeaking(id){
+  const item=voiceAnalyzers.get(id);
+  if(item){try{item.source.disconnect();item.analyser.disconnect();}catch(err){}voiceAnalyzers.delete(id);}
+  if(speakingUsers.delete(id))refreshSpeakingIndicators();
+}
+function refreshSpeakingIndicators(){
+  document.querySelectorAll('[data-voice-user]').forEach(el=>el.classList.toggle('speaking',speakingUsers.has(el.dataset.voiceUser)));
+}
+function monitorSpeaking(){
+  let changed=false;
+  for(const [id,item] of voiceAnalyzers){
+    item.analyser.getByteTimeDomainData(item.data);let sum=0;
+    for(const value of item.data){const sample=(value-128)/128;sum+=sample*sample;}
+    const rms=Math.sqrt(sum/item.data.length),active=rms>.045;
+    if(active&&!speakingUsers.has(id)){speakingUsers.add(id);changed=true;}
+    else if(!active&&speakingUsers.delete(id))changed=true;
+  }
+  if(changed)refreshSpeakingIndicators();
+  if(voiceAnalyzers.size)speakingRaf=requestAnimationFrame(monitorSpeaking);
+  else speakingRaf=0;
+}
+
 async function joinVoice(){
   if(stream||!channel)return;
   if(!navigator.mediaDevices?.getUserMedia)return toastMsg('Microphone requires HTTPS and a supported browser.');
   unlockUiAudio();$('joinVoiceBtn').disabled=true;setVoiceConnection('connecting');
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});muted=false;$('joinVoiceBtn').hidden=true;$('muteBtn').hidden=false;$('leaveVoiceBtn').hidden=false;$('muteBtn').textContent='Mute mic';await channel.track({user_id:me.id,name:nick,voice:true});voiceJoined=true;playUiSound('join');setVoiceConnection('connected');presence();await syncPeers()}
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});muted=false;$('joinVoiceBtn').hidden=true;$('muteBtn').hidden=false;$('leaveVoiceBtn').hidden=false;$('muteBtn').textContent='Mute mic';await channel.track({user_id:me.id,name:nick,voice:true});voiceJoined=true;watchSpeaking(me.id,stream);playUiSound('join');setVoiceConnection('connected');presence();await syncPeers()}
   catch(e){console.error(e);voiceJoined=false;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;toastMsg(e.name==='NotAllowedError'?'Allow microphone access in your browser.':'Could not start microphone: '+e.message);$('joinVoiceBtn').hidden=false;setVoiceConnection('disconnected')}
   finally{$('joinVoiceBtn').disabled=false}
 }
 async function getVoiceIceServers(){const {data:{session},error}=await db.auth.getSession();if(error)throw error;if(!session?.access_token)throw Error('Chat session expired. Refresh the page and try again.');const response=await fetch(TURN_CREDENTIALS_ENDPOINT,{method:'POST',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:JSON.stringify({})});const data=await response.json().catch(()=>({}));if(!response.ok||!Array.isArray(data.iceServers)||!data.iceServers.length)throw Error(data.error||'Could not obtain TURN relay credentials.');return data.iceServers}
-async function makePeer(id){if(peerPromises.has(id))return peerPromises.get(id);const existing=peers.get(id);if(existing?.pc)return existing.pc;if(!existing)peers.set(id,{pc:null,q:[]});const task=(async()=>{try{const iceServers=await getVoiceIceServers();if(!stream)throw Error('Microphone is no longer active.');const queued=peers.get(id)?.q||[];const pc=new RTCPeerConnection({iceServers});const entry={pc,q:queued,restarting:false};peers.set(id,entry);stream.getTracks().forEach(t=>pc.addTrack(t,stream));pc.onicecandidate=e=>{if(e.candidate)sendSignal(id,{type:'candidate',candidate:e.candidate})};pc.ontrack=e=>{let a=$('remote-'+id);if(!a){a=document.createElement('audio');a.id='remote-'+id;a.autoplay=true;a.playsInline=true;a.hidden=true;document.body.append(a)}a.srcObject=e.streams[0];a.play().catch(()=>toastMsg('Tap once to allow audio playback.'))};pc.oniceconnectionstatechange=()=>{if(['failed','disconnected'].includes(pc.iceConnectionState)&&!entry.restarting){entry.restarting=true;setTimeout(async()=>{if(peers.get(id)!==entry||!stream)return;try{const fresh=await getVoiceIceServers();pc.setConfiguration({...pc.getConfiguration(),iceServers:fresh});pc.restartIce()}catch(err){console.warn('ICE restart failed:',err);toastMsg('Voice relay reconnect failed. Check TURN service settings.')}finally{entry.restarting=false}},pc.iceConnectionState==='disconnected'?5000:0)}};pc.onconnectionstatechange=()=>{if(pc.connectionState==='closed')removePeer(id);updateVoiceConnectionState()};const iceStateHandler=pc.oniceconnectionstatechange;pc.oniceconnectionstatechange=()=>{iceStateHandler?.();updateVoiceConnectionState()};updateVoiceConnectionState();return pc}catch(err){if(!peers.get(id)?.pc)peers.delete(id);throw err}})();peerPromises.set(id,task);try{return await task}finally{peerPromises.delete(id)}}
-function removePeer(id){const p=peers.get(id);if(p){p.pc?.close();peers.delete(id)}$('remote-'+id)?.remove();updateVoiceConnectionState()}
+async function makePeer(id){if(peerPromises.has(id))return peerPromises.get(id);const existing=peers.get(id);if(existing?.pc)return existing.pc;if(!existing)peers.set(id,{pc:null,q:[]});const task=(async()=>{try{const iceServers=await getVoiceIceServers();if(!stream)throw Error('Microphone is no longer active.');const queued=peers.get(id)?.q||[];const pc=new RTCPeerConnection({iceServers});const entry={pc,q:queued,restarting:false};peers.set(id,entry);stream.getTracks().forEach(t=>pc.addTrack(t,stream));pc.onicecandidate=e=>{if(e.candidate)sendSignal(id,{type:'candidate',candidate:e.candidate})};pc.ontrack=e=>{let a=$('remote-'+id);if(!a){a=document.createElement('audio');a.id='remote-'+id;a.autoplay=true;a.playsInline=true;a.hidden=true;document.body.append(a)}a.srcObject=e.streams[0];watchSpeaking(id,e.streams[0]);a.play().catch(()=>toastMsg('Tap once to allow audio playback.'))};pc.oniceconnectionstatechange=()=>{if(['failed','disconnected'].includes(pc.iceConnectionState)&&!entry.restarting){entry.restarting=true;setTimeout(async()=>{if(peers.get(id)!==entry||!stream)return;try{const fresh=await getVoiceIceServers();pc.setConfiguration({...pc.getConfiguration(),iceServers:fresh});pc.restartIce()}catch(err){console.warn('ICE restart failed:',err);toastMsg('Voice relay reconnect failed. Check TURN service settings.')}finally{entry.restarting=false}},pc.iceConnectionState==='disconnected'?5000:0)}};pc.onconnectionstatechange=()=>{if(pc.connectionState==='closed')removePeer(id);updateVoiceConnectionState()};const iceStateHandler=pc.oniceconnectionstatechange;pc.oniceconnectionstatechange=()=>{iceStateHandler?.();updateVoiceConnectionState()};updateVoiceConnectionState();return pc}catch(err){if(!peers.get(id)?.pc)peers.delete(id);throw err}})();peerPromises.set(id,task);try{return await task}finally{peerPromises.delete(id)}}
+function removePeer(id){const p=peers.get(id);if(p){p.pc?.close();peers.delete(id)}stopWatchingSpeaking(id);$('remote-'+id)?.remove();updateVoiceConnectionState()}
 async function syncPeers(){if(!stream||!channel)return;const members=flatten().filter(x=>x.voice&&x.user_id&&x.user_id!==me.id),ids=new Set(members.map(x=>x.user_id));for(const id of [...peers.keys()])if(!ids.has(id))removePeer(id);for(const x of members){const id=x.user_id;if(me.id.localeCompare(id)<0&&!peers.get(id)?.pc&&!peerPromises.has(id)){try{const pc=await makePeer(id);const o=await pc.createOffer();await pc.setLocalDescription(o);await sendSignal(id,{type:'offer',description:pc.localDescription})}catch(e){console.error(e);toastMsg('Could not create voice connection: '+(e.message||'TURN setup failed'));removePeer(id)}}}}
 async function sendSignal(to,s){if(channel)await channel.send({type:'broadcast',event:'rtc-signal',payload:{from:me.id,to,signal:s}})}
 async function signal(payload){if(!payload||payload.to!==me?.id||!stream||!payload.from)return;const id=payload.from,s=payload.signal;try{let p=peers.get(id);if(s.type==='offer'){const pc=await makePeer(id);p=peers.get(id);await pc.setRemoteDescription(new RTCSessionDescription(s.description));for(const c of p.q.splice(0))await pc.addIceCandidate(new RTCIceCandidate(c));const a=await pc.createAnswer();await pc.setLocalDescription(a);await sendSignal(id,{type:'answer',description:pc.localDescription})}else if(s.type==='answer'&&p?.pc){await p.pc.setRemoteDescription(new RTCSessionDescription(s.description));for(const c of p.q.splice(0))await p.pc.addIceCandidate(new RTCIceCandidate(c))}else if(s.type==='candidate'){if(!p){peers.set(id,{pc:null,q:[s.candidate]})}else if(!p.pc?.remoteDescription)p.q.push(s.candidate);else await p.pc.addIceCandidate(new RTCIceCandidate(s.candidate))}}catch(e){console.error(e);toastMsg('Voice link failed: '+(e.message||'check TURN relay settings'))}}
 async function leaveVoice(show=true){
   const wasInVoice=!!stream;voiceJoined=false;
   for(const id of [...peers.keys()])removePeer(id);
+  for(const id of [...voiceAnalyzers.keys()])stopWatchingSpeaking(id);
   if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
   muted=false;$('joinVoiceBtn').hidden=false;$('muteBtn').hidden=true;$('leaveVoiceBtn').hidden=true;
   if(channel&&me)try{await channel.track({user_id:me.id,name:nick,voice:false})}catch{}
